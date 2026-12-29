@@ -232,6 +232,80 @@ sub spawn_system_mirror {
     return 'spawned';
 }
 
+# Pre-upload keep window. Runs bin/pre-retention.sh once per day, before the
+# first put whose local path is inside today's dated backup folder. The
+# marker state/pre-retention-<day> (O_EXCL) makes it at most once per day.
+# It never fails the put. A keepalive line is printed every 60s so cPanel's
+# read timeout (destination timeout) does not fire while it runs; cPanel
+# ignores put stdout. Hard limit: PRE_RETENTION_LIMIT seconds.
+my $PRE_RETENTION_LIMIT = 1200;
+
+sub pre_log {
+    my ($level, $message) = @_;
+    $message =~ s/[^\x20-\x7e]/?/g;
+    if (sysopen(my $fh, "$ROOT/logs/backup.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0600)) {
+        print $fh strftime('%Y-%m-%dT%H:%M:%S', localtime) . " [$level] $message\n";
+        close $fh;
+    }
+}
+
+sub pre_upload_retention {
+    my ($local) = @_;
+    my $today = strftime('%Y-%m-%d', localtime);
+    return if !defined $local || $local =~ m{validate\.tmp-};
+    return if index($local, "/$today/") < 0;
+    my $helper = "$ROOT/bin/pre-retention.sh";
+    my $dir = "$ROOT/state";
+    return if -l $dir || !-d $dir;
+    my @dir_stat = lstat($dir);
+    return if !@dir_stat || $dir_stat[4] != 0 || ($dir_stat[2] & 022);
+    my $marker = "$dir/pre-retention-$today";
+    return if -e $marker || -l $marker;
+    sysopen(my $mfh, $marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or return;
+    print $mfh "date=$today pid=$$\n";
+    close $mfh;
+    my @st = lstat($helper);
+    if (!@st || -l _ || !-f _ || $st[4] != 0 || ($st[2] & 022) || !-x _) {
+        pre_log('WARN', "pre-upload keep window skipped: $helper missing or unsafe; uploads continue");
+        return;
+    }
+    my $pid = fork();
+    if (!defined $pid) {
+        pre_log('WARN', 'pre-upload keep window could not start (fork failed); uploads continue');
+        return;
+    }
+    if ($pid == 0) {
+        setpgrp(0, 0);
+        open STDIN, '<', '/dev/null';
+        mkdir "$ROOT/logs", 0700;
+        open STDOUT, '>>', "$ROOT/logs/pre-retention.log" or exit 1;
+        open STDERR, '>&', \*STDOUT or exit 1;
+        exec '/bin/bash', $helper or exit 1;
+    }
+    my $start = time;
+    my $last = $start;
+    my $done = 0;
+    while (1) {
+        my $r = waitpid($pid, POSIX::WNOHANG());
+        if ($r == $pid || $r == -1) { $done = 1; last; }
+        if (time - $start >= $PRE_RETENTION_LIMIT) { last; }
+        if (time - $last >= 60) {
+            print STDOUT "PARSPACK: pre-upload retention running\n";
+            STDOUT->flush;
+            $last = time;
+        }
+        sleep 2;
+    }
+    if (!$done) {
+        kill 'TERM', -$pid;
+        sleep 5;
+        kill 'KILL', -$pid;
+        waitpid($pid, 0);
+        pre_log('WARN', "pre-upload keep window exceeded ${PRE_RETENTION_LIMIT}s and was stopped; uploads continue");
+    }
+    return;
+}
+
 sub run_ok {
     my (@cmd) = @_;
     trace('EXEC ' . join(' ', map { defined $_ ? $_ : '' } @cmd[0 .. 1]));
@@ -292,6 +366,7 @@ if ($cmd eq 'put') {
     # The date directory comes from chdir's previous STDOUT, which cPanel passes
     # back as $local_dir, or from the backup path itself. It is not process state.
     my $remote = composed_remote($dest_file, 1, $canonical, $local_dir);
+    pre_upload_retention($canonical);
     trace('EXEC ' . $ENGINE);
     my $status = system($ENGINE, $canonical, $remote);
     trace("EXEC status=$status");
@@ -300,20 +375,10 @@ if ($cmd eq 'put') {
         $code = $status >> 8;
     }
     if ($code == 0) {
-        my $day = backup_day($canonical);
-        my $needed = '1';
-        if ($day ne '') {
-            my $flag = eval { py_stdout('mirror-needed', '--', $day) };
-            $needed = defined $flag ? $flag : '1';
-        }
-        if ($needed eq '0') {
-            note_mirror("system mirror skipped for $day; day is already partial or complete");
-        } else {
-            my $mirror = spawn_system_mirror($canonical, $remote);
-            if ($mirror eq 'marker-failed') {
-                note_mirror('system pending marker could not be written; put failed closed');
-                exit 1;
-            }
+        my $mirror = spawn_system_mirror($canonical, $remote);
+        if ($mirror eq 'marker-failed') {
+            note_mirror('system pending marker could not be written; put failed closed');
+            exit 1;
         }
     }
     exit $code;

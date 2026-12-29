@@ -350,8 +350,33 @@ while IFS= read -r -d '' file; do
 done < <(find -P "$system_dir" -type f -print0)
 fi
 
+# Remote keep window (REMOTE_KEEP_DAYS). Guards live in parspack_retention.py:
+# PRODUCTION + ALLOW_REMOTE_DELETE only, dated folders older than the cutoff
+# only, never today or the newest verified day.
+run_keep_window() {
+  if [[ "${MODE:-}" == "PRODUCTION" && "${ALLOW_REMOTE_DELETE:-}" == "1" && "${REMOTE_KEEP_DAYS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    pp_log INFO "Applying remote keep window of $REMOTE_KEEP_DAYS days"
+    set +e
+    "$ROOT/bin/parspackctl" retention --apply
+    keep_rc=$?
+    set -e
+    if [[ "$keep_rc" -ne 0 ]]; then
+      pp_log ERROR "Remote keep window did not finish"
+      # Report builder elevates OK→WARNING while this marker exists.
+      printf 'day=%s\n' "$day_name" > "$STATE_DIR/retention-failed-$day_name.tmp"
+      chmod 600 "$STATE_DIR/retention-failed-$day_name.tmp"
+      mv -f -- "$STATE_DIR/retention-failed-$day_name.tmp" "$STATE_DIR/retention-failed-$day_name"
+      chmod 600 "$STATE_DIR/retention-failed-$day_name"
+    else
+      rm -f -- "$STATE_DIR/retention-failed-$day_name"
+    fi
+  fi
+}
+
 pp_log INFO "system mirror finished sent=$sent failed=$failed skipped=$skipped gate=$gate"
 if (( failed > 0 )); then
+  pp_log WARN "system mirror had $failed failure(s); applying retention anyway"
+  run_keep_window
   send_report 1
 fi
 if (( sent + skipped == 0 )); then
@@ -400,21 +425,5 @@ pp_state set-run --date "$day_name" --state complete || true
 if ! clear_pending_marker; then
   send_report 1
 fi
-if [[ "${MODE:-}" == "PRODUCTION" && "${ALLOW_REMOTE_DELETE:-}" == "1" && "${REMOTE_KEEP_DAYS:-0}" =~ ^[1-9][0-9]*$ ]]; then
-  pp_log INFO "Applying remote keep window of $REMOTE_KEEP_DAYS days"
-  set +e
-  "$ROOT/bin/parspackctl" retention --apply
-  keep_rc=$?
-  set -e
-  if [[ "$keep_rc" -ne 0 ]]; then
-    pp_log ERROR "Remote keep window did not finish"
-    # Report builder elevates OK→WARNING while this marker exists.
-    printf 'day=%s\n' "$day_name" > "$STATE_DIR/retention-failed-$day_name.tmp"
-    chmod 600 "$STATE_DIR/retention-failed-$day_name.tmp"
-    mv -f -- "$STATE_DIR/retention-failed-$day_name.tmp" "$STATE_DIR/retention-failed-$day_name"
-    chmod 600 "$STATE_DIR/retention-failed-$day_name"
-  else
-    rm -f -- "$STATE_DIR/retention-failed-$day_name"
-  fi
-fi
+run_keep_window
 send_report 0

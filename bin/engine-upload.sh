@@ -117,6 +117,99 @@ verify_remote_content_sha() {
   printf '%s\n' "$remote_sha"
 }
 
+# Local copies that cPanel still needs.
+# On a weekly or monthly backup day cPanel uploads the same local file again
+# to weekly/DATE/... or monthly/DATE/... (keep_local = 1). Deleting the local
+# file right after the daily upload made those copies fail with
+# "attempted to validate a file that does not exist".
+# So for a file under BACKUPDIR/DATE/, when DATE is a weekly or monthly day,
+# the local file is deleted only after every remote copy cPanel needs for it
+# (DATE/..., weekly/DATE/..., monthly/DATE/...) exists with the same size.
+# The weekly/monthly copies under BACKUPDIR/weekly and BACKUPDIR/monthly are
+# hard links owned by cPanel retention and are never touched here.
+whm_value() {
+  local key="$1"
+  [[ -f /var/cpanel/backups/config && ! -L /var/cpanel/backups/config ]] || return 1
+  python3 - "$key" <<'PY'
+import sys
+key = sys.argv[1]
+try:
+    for line in open("/var/cpanel/backups/config", encoding="utf-8", errors="replace"):
+        if line.startswith(key + ":"):
+            print(line.split(":", 1)[1].strip().strip(chr(39) + chr(34)))
+            break
+except OSError:
+    pass
+PY
+}
+
+remote_copy_present() {
+  local target="$1" checked rc size_now
+  set +e
+  checked="$(read_remote_stat "$target")"
+  rc=$?
+  set -e
+  [[ "$rc" -eq 0 && "$checked" != "missing" ]] || return 1
+  size_now="${checked%%$'\t'*}"
+  [[ "$size_now" == "$local_size" ]]
+}
+
+# Prints nothing. Returns 0 when the local file may be deleted now,
+# 1 when cPanel still needs it for a weekly or monthly copy.
+tier_copies_done() {
+  local file="$1"
+  local base day rest dow dom weekly_day monthly_dates weekly_on monthly_on
+  local head tail_rel prefix_root tier needed=() t
+  base="$(whm_value BACKUPDIR || true)"
+  [[ "$base" =~ ^/[A-Za-z0-9._/-]+$ ]] || base="/MainBackup"
+  base="${base%/}"
+  [[ "$file" == "$base"/* ]] || return 0
+  rest="${file#"$base"/}"
+  day="${rest%%/*}"
+  [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$rest" == */* ]] || return 0
+  weekly_on="$(whm_value BACKUP_WEEKLY_ENABLE || true)"
+  monthly_on="$(whm_value BACKUP_MONTHLY_ENABLE || true)"
+  weekly_day="$(whm_value BACKUP_WEEKLY_DAY || true)"
+  monthly_dates="$(whm_value BACKUP_MONTHLY_DATES || true)"
+  dow="$(date -d "$day" +%w 2>/dev/null || true)"
+  dom="$(date -d "$day" +%-d 2>/dev/null || true)"
+  if [[ "$weekly_on" == "yes" && "$weekly_day" =~ ^[0-6]$ && "$dow" == "$weekly_day" ]]; then
+    needed+=(weekly)
+  fi
+  if [[ "$monthly_on" == "yes" && "$dom" =~ ^[0-9]+$ ]]; then
+    local m
+    IFS=',' read -r -a _months <<< "$monthly_dates"
+    for m in "${_months[@]}"; do
+      m="${m// /}"
+      if [[ "$m" == "$dom" ]]; then needed+=(monthly); break; fi
+    done
+  fi
+  (( ${#needed[@]} > 0 )) || return 0
+
+  # Locate "/DATE/" inside TARGET and build the sibling copies.
+  [[ "$TARGET" == */"$day"/* ]] || return 1
+  head="${TARGET%%/"$day"/*}"
+  tail_rel="${TARGET#*$head/$day/}"
+  local current="daily"
+  for t in weekly monthly; do
+    if [[ "$head" == */"$t" ]]; then
+      current="$t"
+      head="${head%"/$t"}"
+    fi
+  done
+  prefix_root="$head"
+  needed+=(daily)
+  for t in "${needed[@]}"; do
+    [[ "$t" == "$current" ]] && continue
+    if [[ "$t" == daily ]]; then
+      remote_copy_present "$prefix_root/$day/$tail_rel" || return 1
+    else
+      remote_copy_present "$prefix_root/$t/$day/$tail_rel" || return 1
+    fi
+  done
+  return 0
+}
+
 maybe_delete_local() {
   local file="$1"
   local digest="$2"
@@ -161,6 +254,10 @@ recheck_then_delete() {
     if [[ -n "${state_id:-}" ]]; then
       pp_state note deleted --id "$state_id" || true
     fi
+    return 0
+  fi
+  if ! tier_copies_done "$file"; then
+    pp_log INFO "Local file kept because cPanel still needs it for the weekly or monthly copy: $file"
     return 0
   fi
   set +e
@@ -256,8 +353,43 @@ upload_lock_wait_seconds() {
   if [[ "${PARSPACK_TREE_STABLE:-}" == "1" ]]; then
     printf '%s\n' "${SYSTEM_UPLOAD_LOCK_WAIT_SECONDS:-600}"
   else
-    printf '%s\n' "${UPLOAD_LOCK_WAIT_SECONDS:-120}"
+    printf '%s\n' "${UPLOAD_LOCK_WAIT_SECONDS:-600}"
   fi
+}
+
+effective_retry_count() {
+  local base="${RETRY_COUNT:-3}" cap
+  if [[ "${PARSPACK_TREE_STABLE:-}" == "1" ]]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  cap="${TRANSPORT_RETRY_COUNT:-2}"
+  if (( base > cap )); then
+    printf '%s\n' "$cap"
+  else
+    printf '%s\n' "$base"
+  fi
+}
+
+effective_retry_delay_cap() {
+  local base="${RETRY_DELAY_CAP_SECONDS:-300}" cap
+  if [[ "${PARSPACK_TREE_STABLE:-}" == "1" ]]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  cap="${TRANSPORT_RETRY_DELAY_CAP_SECONDS:-30}"
+  if (( base > cap )); then
+    printf '%s\n' "$cap"
+  else
+    printf '%s\n' "$base"
+  fi
+}
+
+first_err_line() {
+  local f="${1:-}" line=""
+  [[ -n "$f" && -s "$f" ]] || return 0
+  line="$(tr '\r' '\n' <"$f" | awk 'NF { gsub(/[[:cntrl:]]/, " "); print; exit }')"
+  printf '%s' "${line:0:300}"
 }
 
 if [[ "${1:-}" == "--due" ]]; then
@@ -306,6 +438,10 @@ if [[ "$MODE" != "PRODUCTION" && "$cpanel_probe" -eq 0 ]]; then
   probe_rc=$?
   set -e
   if [[ "$probe_rc" -ne 0 ]] && ! pp_py stat-missing -- "$errf" && ! pp_py stat-missing -- "$outf"; then
+    err_detail="$(first_err_line "$errf")"
+    if [[ -n "$err_detail" ]]; then
+      pp_die "TEST mode could not reach the bucket ($err_detail); nothing was uploaded"
+    fi
     pp_die "TEST mode could not reach the bucket; nothing was uploaded"
   fi
   pp_log INFO "MODE=$MODE: configuration, path, and bucket were checked; nothing was uploaded: $LOCAL_FILE"
@@ -329,8 +465,10 @@ if [[ "$cpanel_probe" -eq 0 ]]; then
   fi
 fi
 
+max_retries="$(effective_retry_count)"
+delay_cap="$(effective_retry_delay_cap)"
 read_attempt=1
-while (( read_attempt <= RETRY_COUNT )); do
+while (( read_attempt <= max_retries )); do
   set +e
   remote_stat="$(read_remote_stat "$TARGET")"
   remote_rc=$?
@@ -341,10 +479,10 @@ while (( read_attempt <= RETRY_COUNT )); do
   if [[ "$remote_rc" -eq 2 ]]; then
     pp_die "Remote storage refused the request; upload was not started"
   fi
-  if (( read_attempt >= RETRY_COUNT )); then
+  if (( read_attempt >= max_retries )); then
     pp_die "Could not read the remote object; upload was not started"
   fi
-  delay="$(pp_py retry-delay -- "$read_attempt" "$RETRY_DELAY_SECONDS" "${RETRY_DELAY_CAP_SECONDS:-300}")"
+  delay="$(pp_py retry-delay -- "$read_attempt" "$RETRY_DELAY_SECONDS" "$delay_cap")"
   pp_log INFO "Retrying the remote read after ${delay}s"
   sleep "$delay"
   read_attempt=$((read_attempt + 1))
@@ -561,10 +699,10 @@ note_retry() {
   if [[ "$kind" == "FATAL" ]]; then
     pp_die "Upload failed and will not be retried: $LOCAL_FILE"
   fi
-  if (( attempt >= RETRY_COUNT )); then
-    pp_die "Upload failed after ${RETRY_COUNT} attempts: $LOCAL_FILE"
+  if (( attempt >= max_retries )); then
+    pp_die "Upload failed after ${max_retries} attempts: $LOCAL_FILE"
   fi
-  delay="$(pp_py retry-delay -- "$attempt" "$RETRY_DELAY_SECONDS" "${RETRY_DELAY_CAP_SECONDS:-300}")"
+  delay="$(pp_py retry-delay -- "$attempt" "$RETRY_DELAY_SECONDS" "$delay_cap")"
   pp_log INFO "Retrying after ${delay}s"
   if [[ "$how" == "upload-failed" && -n "${state_id:-}" ]]; then
     pp_state note uploading --id "$state_id" --checksum "$local_sha" --attempt "$((attempt + 1))" --pid "$$" || true
@@ -576,11 +714,11 @@ note_retry() {
 part_sent=0
 part_ready=0
 attempt=1
-while (( attempt <= RETRY_COUNT )); do
+while (( attempt <= max_retries )); do
   start="$(date +%s)"
   if (( part_ready == 0 )); then
     if (( part_sent == 0 )); then
-      pp_log INFO "Uploading attempt ${attempt}/${RETRY_COUNT}: ${LOCAL_FILE} -> ${upload_part}"
+      pp_log INFO "Uploading attempt ${attempt}/${max_retries}: ${LOCAL_FILE} -> ${upload_part}"
       errf="$(pp_mktemp)"
       set +e
       pp_mc put --parallel "$PARALLEL_PARTS" --part-size "$PART_SIZE" --checksum SHA256 -- "$LOCAL_FILE" "$upload_part" 2>"$errf"
@@ -597,13 +735,18 @@ while (( attempt <= RETRY_COUNT )); do
             note_retry FATAL upload-failed "Destination storage is full; remote delete is disabled so old objects were not pruned: $LOCAL_FILE"
           fi
         else
-          note_retry "$kind" upload-failed "Upload command failed"
+          err_detail="$(first_err_line "$errf")"
+          if [[ -n "$err_detail" ]]; then
+            note_retry "$kind" upload-failed "Upload command failed: $err_detail"
+          else
+            note_retry "$kind" upload-failed "Upload command failed"
+          fi
         fi
         continue
       fi
       part_sent=1
     else
-      pp_log INFO "Checking temporary object attempt ${attempt}/${RETRY_COUNT}: ${upload_part}"
+      pp_log INFO "Checking temporary object attempt ${attempt}/${max_retries}: ${upload_part}"
     fi
     case "$(classify_remote "$upload_part")" in
       match)
@@ -624,7 +767,7 @@ while (( attempt <= RETRY_COUNT )); do
         ;;
     esac
   else
-    pp_log INFO "Publishing verified temporary object attempt ${attempt}/${RETRY_COUNT}: $TARGET"
+    pp_log INFO "Publishing verified temporary object attempt ${attempt}/${max_retries}: $TARGET"
     if [[ -n "${state_id:-}" ]]; then
       pp_state note verifying --id "$state_id"
     fi
@@ -637,7 +780,12 @@ while (( attempt <= RETRY_COUNT )); do
   if [[ "$copy_rc" -ne 0 ]]; then
     kind="$(pp_py classify-error <"$errf" 2>/dev/null || true)"
     [[ "$kind" == "FATAL" ]] || kind="RETRYABLE"
-    note_retry "$kind" verify-failed "Verified temporary object could not be copied. It was kept and the destination was left untouched: $TARGET"
+    err_detail="$(first_err_line "$errf")"
+    if [[ -n "$err_detail" ]]; then
+      note_retry "$kind" verify-failed "Verified temporary object could not be copied ($err_detail). It was kept and the destination was left untouched: $TARGET"
+    else
+      note_retry "$kind" verify-failed "Verified temporary object could not be copied. It was kept and the destination was left untouched: $TARGET"
+    fi
     continue
   fi
   publish_ok=0
@@ -680,4 +828,4 @@ while (( attempt <= RETRY_COUNT )); do
   note_retry RETRYABLE verify-failed "Copied object failed verification after publish (see size/checksum detail above). The temporary object was kept and the local file was kept: $TARGET"
 done
 
-pp_die "Upload failed after ${RETRY_COUNT} attempts: $LOCAL_FILE"
+pp_die "Upload failed after ${max_retries} attempts: $LOCAL_FILE"

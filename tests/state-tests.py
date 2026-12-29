@@ -150,8 +150,8 @@ def migration(directory):
     os.makedirs(tree)
     tsv = os.path.join(tree, "uploads.tsv")
     original = "\n".join((
-        "2026-10-04T03:31:26+0330\t/MainBackup/2026-10-04/accounts/irarmenia.tar.gz\tparspack/c275063/cpanel/2026-10-04/accounts/irarmenia.tar.gz\t1526939084\t18\t1",
-        "2026-10-04T03:31:26+0330\t/MainBackup/2026-10-04/system/dirs/_etc_cpanel.tar.gz\tparspack/c275063/cpanel/2026-10-04/system/dirs/_etc_cpanel.tar.gz\t155652\t4\t1",
+        "2026-10-04T03:31:26+0330\t/MainBackup/2026-10-04/accounts/sampleuser.tar.gz\tparspack/example-bucket/cpanel/2026-10-04/accounts/sampleuser.tar.gz\t1526939084\t18\t1",
+        "2026-10-04T03:31:26+0330\t/MainBackup/2026-10-04/system/dirs/_etc_cpanel.tar.gz\tparspack/example-bucket/cpanel/2026-10-04/system/dirs/_etc_cpanel.tar.gz\t155652\t4\t1",
         "not-a-valid-row",
         "",
     )) + "\n"
@@ -163,7 +163,7 @@ def migration(directory):
     if len(rows) != 2:
         fail("migration imported %s rows" % len(rows))
     accounts = sorted(row["account"] for row in rows)
-    if accounts != ["irarmenia", "system"]:
+    if accounts != ["sampleuser", "system"]:
         fail("migration accounts were %s" % accounts)
     if any(row["status"] != "VERIFIED" for row in rows):
         fail("migration did not mark the old rows verified")
@@ -181,7 +181,7 @@ def migration(directory):
             fail("second open replaced the 0.2.3 backup")
     parspack_state.export_tsv(again, tsv)
     exported = open(tsv, "r", encoding="utf-8").read()
-    if "irarmenia.tar.gz" not in exported or "replaced-after-import" in exported:
+    if "sampleuser.tar.gz" not in exported or "replaced-after-import" in exported:
         fail("compat export did not rebuild uploads.tsv from the database")
     if not os.path.isfile(os.path.join(tree, "events.jsonl")):
         fail("jsonl event log was not written")

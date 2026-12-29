@@ -20,9 +20,16 @@ cmd="${1:-}"
 [[ -n "$cmd" ]] || { usage; exit 2; }
 shift
 
+first_err_line() {
+  local f="${1:-}" line=""
+  [[ -n "$f" && -s "$f" ]] || return 0
+  line="$(tr '\r' '\n' <"$f" | awk 'NF { gsub(/[[:cntrl:]]/, " "); print; exit }')"
+  printf '%s' "${line:0:300}"
+}
+
 # A missing prefix is an empty listing. mc may report that on stderr or stdout.
 ls_one() {
-  local target="$1" errf listing status outf
+  local target="$1" errf listing status outf err_detail
   errf="$(pp_mktemp)"
   set +e
   listing="$(pp_mc ls --json -- "$target" 2>"$errf")"
@@ -33,6 +40,13 @@ ls_one() {
   if [[ "$status" -ne 0 ]]; then
     if pp_py stat-missing -- "$errf" || pp_py stat-missing -- "$outf"; then
       return 0
+    fi
+    err_detail="$(first_err_line "$errf")"
+    if [[ -z "$err_detail" ]]; then
+      err_detail="$(first_err_line "$outf")"
+    fi
+    if [[ -n "$err_detail" ]]; then
+      pp_log ERROR "mc ls failed for ${target}: ${err_detail}"
     fi
     return 1
   fi
@@ -51,7 +65,18 @@ case "$cmd" in
     fi
     target="$(pp_py object-key --allow-empty -- "$rel")"
     marker="$(pp_mktemp)"
-    pp_mc put -- "$marker" "${target}/.keep" >/dev/null
+    errf="$(pp_mktemp)"
+    set +e
+    pp_mc put -- "$marker" "${target}/.keep" >/dev/null 2>"$errf"
+    mkdir_rc=$?
+    set -e
+    if [[ "$mkdir_rc" -ne 0 ]]; then
+      err_detail="$(first_err_line "$errf")"
+      if [[ -n "$err_detail" ]]; then
+        pp_log ERROR "mc put .keep failed for ${target}: ${err_detail}"
+      fi
+      exit "$mkdir_rc"
+    fi
     ;;
 
   chdir)
@@ -198,6 +223,10 @@ case "$cmd" in
     status=$?
     set -e
     if [[ "$status" -ne 0 ]]; then
+      err_detail="$(first_err_line "$errf")"
+      if [[ -n "$err_detail" ]]; then
+        pp_die "refused: remote listing failed ($err_detail)"
+      fi
       pp_die "refused: remote listing failed"
     fi
     keys="$(printf '%s\n' "$listing" | pp_py retention-confirm -- "$rel")"

@@ -2093,7 +2093,7 @@ def dispatch(argv):
                 day = parspack_retention.authorize(
                     conf,
                     relative,
-                    "rmdir" if "/" not in relative else "delete",
+                    parspack_retention.log_kind(relative),
                     datetime.date.today().isoformat(),
                     parspack_retention.newest_verified_day(os.path.join(conf["STATE_DIR"], "parspack.db")),
                 )
@@ -2210,14 +2210,14 @@ def self_test():
     assert not is_validation_name("validate.tmp-foo-foo.txt")
     assert not is_validation_name("dir/validate.tmp-123-456.txt")
     assert not is_validation_name("validate.tmp-123-456.txt/evil")
-    assert compose_remote("/", "accounts/prmi.tar.gz") == "accounts/prmi.tar.gz"
-    assert compose_remote("2026-09-28", "prmi.tar.gz") == "2026-09-28/prmi.tar.gz"
+    assert compose_remote("/", "accounts/sampleacct.tar.gz") == "accounts/sampleacct.tar.gz"
+    assert compose_remote("2026-09-28", "sampleacct.tar.gz") == "2026-09-28/sampleacct.tar.gz"
     assert compose_remote("2026-09-28", "accounts") == "2026-09-28/accounts"
-    assert compose_remote("/", "2026-09-26/accounts/prmi.tar.gz", dated=True) == "2026-09-26/accounts/prmi.tar.gz"
-    assert compose_remote("/", "prmi.tar.gz", "/backup/2026-09-26/accounts/prmi.tar.gz", True) == "2026-09-26/prmi.tar.gz"
-    assert compose_remote("2026-09-28/accounts", "prmi.tar.gz", dated=True) == "2026-09-28/accounts/prmi.tar.gz"
+    assert compose_remote("/", "2026-09-26/accounts/sampleacct.tar.gz", dated=True) == "2026-09-26/accounts/sampleacct.tar.gz"
+    assert compose_remote("/", "sampleacct.tar.gz", "/backup/2026-09-26/accounts/sampleacct.tar.gz", True) == "2026-09-26/sampleacct.tar.gz"
+    assert compose_remote("2026-09-28/accounts", "sampleacct.tar.gz", dated=True) == "2026-09-28/accounts/sampleacct.tar.gz"
     assert compose_remote("/", "validate.tmp-9-9.txt", dated=True) == "validate.tmp-9-9.txt"
-    assert compose_remote("/", "prmi.tar.gz", dated=True) == "prmi.tar.gz"
+    assert compose_remote("/", "sampleacct.tar.gz", dated=True) == "sampleacct.tar.gz"
     assert under_prefix("cpanel/foo", "cpanel/foo/a.tar.gz")
     assert under_prefix("cpanel/foo", "cpanel/foo")
     assert not under_prefix("cpanel/foo", "cpanel/foobar/a.tar.gz")
@@ -2240,21 +2240,21 @@ def self_test():
     encoded = base64.b64encode(sample_digest).decode("ascii")
     stat_body = json.dumps({"size": 8, "checksum": {"SHA256": encoded}})
     assert stat_names_exact_object(
-        "parspack/bucket/cpanel/2026-09-28/accounts/nadirisite.tar.gz",
-        json.dumps({"name": "nadirisite.tar.gz", "size": 8}),
+        "parspack/bucket/cpanel/2026-09-28/accounts/sampleuser.tar.gz",
+        json.dumps({"name": "sampleuser.tar.gz", "size": 8}),
     )
     assert not stat_names_exact_object(
-        "parspack/bucket/cpanel/2026-09-28/accounts/nadirisite.tar.gz",
-        json.dumps({"name": "nadirisite.tar.gz.parspack-test", "size": 13}),
+        "parspack/bucket/cpanel/2026-09-28/accounts/sampleuser.tar.gz",
+        json.dumps({"name": "sampleuser.tar.gz.parspack-test", "size": 13}),
     )
     assert stat_names_exact_object("parspack/bucket/cpanel/file.tar.gz", stat_body)
     listing = "\n".join((
-        json.dumps({"key": "nadirisite.tar.gz.parspack-test", "type": "file", "size": 13}),
-        json.dumps({"key": "nadirisite.tar.gz", "type": "file", "size": 37036}),
+        json.dumps({"key": "sampleuser.tar.gz.parspack-test", "type": "file", "size": 13}),
+        json.dumps({"key": "sampleuser.tar.gz", "type": "file", "size": 37036}),
     ))
     assert exact_stat_line(
         listing,
-        "parspack/bucket/cpanel/2026-09-28/accounts/nadirisite.tar.gz",
+        "parspack/bucket/cpanel/2026-09-28/accounts/sampleuser.tar.gz",
     ) == "37036\t-\t"
     assert exact_stat_line(listing, "parspack/bucket/cpanel/2026-09-28/accounts/missing.tar.gz") == "missing"
     assert stat_fields(stat_body) == "8\t%s\t" % sample_digest.hex()

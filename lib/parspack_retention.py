@@ -35,8 +35,66 @@ def valid_day(value):
     return True
 
 
+TIERS = ("weekly", "monthly")
+
+
+def split_backup_path(relative):
+    """Return (tier, day, folder) for a sanitized relative path.
+
+    tier is "daily", "weekly", or "monthly". folder is the date folder path
+    relative to the prefix: YYYY-MM-DD, weekly/YYYY-MM-DD, or monthly/YYYY-MM-DD.
+    Anything else returns None.
+    """
+    parts = relative.split("/")
+    if parts[0] in TIERS:
+        if len(parts) < 2 or not valid_day(parts[1]):
+            return None
+        return parts[0], parts[1], parts[0] + "/" + parts[1]
+    if valid_day(parts[0]):
+        return "daily", parts[0], parts[0]
+    return None
+
+
+def folder_depth(tier):
+    return 1 if tier == "daily" else 2
+
+
+def newest_local_tier_day(tier):
+    """Newest date folder under BACKUPDIR/weekly or BACKUPDIR/monthly, or None."""
+    base = "/MainBackup"
+    try:
+        if os.path.isfile(WHM_CONFIG) and not os.path.islink(WHM_CONFIG):
+            for line in open(WHM_CONFIG, "r", encoding="utf-8", errors="replace").read(65536).splitlines():
+                if "=" in line and line.split("=", 1)[0].strip() == "BACKUPDIR":
+                    value = line.split("=", 1)[1].strip().strip(chr(39) + chr(34))
+                    if value.startswith("/") and os.path.isdir(value):
+                        base = value
+    except OSError:
+        pass
+    path = os.path.join(base, tier)
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return None
+    days = sorted(name for name in names if valid_day(name) and os.path.isdir(os.path.join(path, name)))
+    return days[-1] if days else None
+
+
+def log_kind(relative):
+    """rmdir when the path is exactly a daily, weekly, or monthly date folder."""
+    try:
+        cleaned = parspack_config.sanitize_remote(relative, allow_empty=False)
+    except parspack_config.ConfigError:
+        return "delete"
+    found = split_backup_path(cleaned)
+    if found and len(cleaned.split("/")) == folder_depth(found[0]):
+        return "rmdir"
+    return "delete"
+
+
 def authorize(conf, relative, kind, today, newest_verified):
-    """Allow one key inside prefix/YYYY-MM-DD/. Refuse everything else."""
+    """Allow one key inside prefix/YYYY-MM-DD/, prefix/weekly/YYYY-MM-DD/,
+    or prefix/monthly/YYYY-MM-DD/. Refuse everything else."""
     if conf.get("MODE") != "PRODUCTION" or conf.get("ALLOW_REMOTE_DELETE") != "1":
         raise RetentionError("refused: remote delete disabled")
     if kind not in ("delete", "rmdir"):
@@ -56,21 +114,38 @@ def authorize(conf, relative, kind, today, newest_verified):
     if relative in ("", "/"):
         raise RetentionError("refused: bucket root")
     parts = relative.split("/")
-    if not valid_day(parts[0]):
+    found = split_backup_path(relative)
+    if found is None:
         raise RetentionError("refused: not a date folder")
-    if kind == "delete" and len(parts) < 2:
+    tier, day, folder = found
+    depth = folder_depth(tier)
+    if kind == "rmdir" and len(parts) != depth:
+        raise RetentionError("refused: not exactly a date folder")
+    if kind == "delete" and len(parts) <= depth:
         raise RetentionError("refused: not a file inside a date folder")
-    day = parts[0]
     if day == today:
         raise RetentionError("refused: today's folder")
-    if not newest_verified:
-        raise RetentionError("refused: newest verified day is unknown")
-    if day == newest_verified:
-        raise RetentionError("refused: newest verified day")
-    keep_days = keep_days_of(conf)
-    if keep_days and day >= keep_cutoff(today, keep_days):
-        raise RetentionError("refused: inside the keep window")
-    return day
+    if tier == "daily":
+        if not newest_verified:
+            raise RetentionError("refused: newest verified day is unknown")
+        if day == newest_verified:
+            raise RetentionError("refused: newest verified day")
+        keep_days = keep_days_of(conf)
+        if keep_days and day >= keep_cutoff(today, keep_days):
+            raise RetentionError("refused: inside the keep window")
+        return day
+    # weekly/ and monthly/ folders: cPanel's own prune decides by count
+    # (weekly retention, monthly retention). The REMOTE_KEEP_DAYS age window
+    # is never applied here. Only cPanel rmdir of the whole date folder is
+    # accepted, and the newest folder of that tier is always kept.
+    if kind != "rmdir":
+        raise RetentionError("refused: only a whole weekly or monthly date folder can be removed")
+    newest_tier = newest_local_tier_day(tier)
+    if not newest_tier:
+        raise RetentionError("refused: newest %s folder is unknown" % tier)
+    if day >= newest_tier:
+        raise RetentionError("refused: newest %s folder" % tier)
+    return folder
 
 
 def keep_days_of(conf):
@@ -204,7 +279,8 @@ def days_from_prefix_listing(text):
 
 def confirm_listing(relative, text):
     """Return the relative keys that would be removed. Do not remove them."""
-    day = relative.split("/")[0]
+    found = split_backup_path(relative)
+    day = found[2] if found else relative.split("/")[0]
     keys = []
     for key, _size in keys_from_listing(text):
         full = key if key == day or key.startswith(day + "/") else day + "/" + key
